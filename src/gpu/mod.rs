@@ -17,6 +17,23 @@ pub fn create_instance() -> wgpu::Instance {
     wgpu::Instance::new(desc)
 }
 
+/// 列出可用于计算的硬件适配器名称（DX12 后端，去重）。
+/// CPU 软件适配器（WARP）会被跳过，与 [`init_gpu`] 的选择规则一致。
+pub fn enumerate_adapters() -> Vec<String> {
+    let instance = create_instance();
+    let mut names: Vec<String> = Vec::new();
+    for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            continue;
+        }
+        if !names.contains(&info.name) {
+            names.push(info.name);
+        }
+    }
+    names
+}
+
 /// Pick a hardware adapter. Default preference: NVIDIA first (then whatever is
 /// left). `gpu_filter` matches a substring of the adapter name.
 pub fn init_gpu(

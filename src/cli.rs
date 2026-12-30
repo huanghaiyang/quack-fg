@@ -34,8 +34,46 @@ pub enum Command {
         #[arg(long)]
         gpu: Option<String>,
     },
+    /// Open the CPUI control panel (also what a bare `quack-fg` launch does)
+    Gui {
+        #[command(flatten)]
+        run: RunArgs,
+        /// Open the control panel on this page
+        #[arg(long, value_enum, default_value_t = GuiTab::Console)]
+        tab: GuiTab,
+        /// Start frame generation as soon as the control panel opens (requires --target)
+        #[arg(long)]
+        autostart: bool,
+        /// Run a GPU check as soon as the control panel opens
+        #[arg(long, value_enum)]
+        autorun: Option<Autorun>,
+    },
     /// List visible top-level windows (for --target)
     ListWindows,
+}
+
+/// 控制台打开时显示哪一页（`quack-fg gui --tab ...`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum GuiTab {
+    /// 控制台：实时状态、帧率曲线、会话配置与运行日志
+    Console,
+    /// 管线：13 个 GPU 阶段与实时调度状态
+    Pipeline,
+    /// 窗口：挑选捕获目标
+    Windows,
+    /// 测试台：GPU 自测与基准
+    Lab,
+    /// 关于
+    About,
+}
+
+/// 控制台打开后立即在后台线程运行的 GPU 检查。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Autorun {
+    /// 5 项合成帧自测
+    Selftest,
+    /// 合成帧光流 / 插值 / 上传基准
+    Bench,
 }
 
 #[derive(Args, Debug, Clone)]

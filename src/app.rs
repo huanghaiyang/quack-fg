@@ -1,4 +1,7 @@
 //! Live pipeline: window capture (thread) -> FrameGen (GPU) -> overlay swapchain.
+//!
+//! [`run_with`] 同时把阶段、实时帧率与耗时写入 [`LiveMonitor`]，
+//! CPUI 控制台（`src/gui.rs`）只读取监控快照，不直接接触 GPU / 捕获资源。
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -20,14 +23,25 @@ use crate::cli::RunArgs;
 use crate::gpu::frame_gen::{FrameGen, InterpMode};
 use crate::gpu::presenter::Presenter;
 use crate::gpu::{self, Gpu};
+use crate::monitor::{FpsSample, LiveMonitor, LivePhase, LiveStats, HISTORY_CAP, SAMPLE_SECS};
 use crate::overlay::{self, OverlayWindow};
 
 /// windows-capture is told to deliver BGRA8.
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-pub fn list_windows() -> Result<()> {
+/// 一个可捕获的可见顶层窗口（GUI 窗口列表 / `list-windows` 共用）。
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    pub pid: u32,
+    pub width: i32,
+    pub height: i32,
+    pub title: String,
+}
+
+/// 枚举带标题、尺寸为正的可见顶层窗口。
+pub fn enumerate_windows() -> Result<Vec<WindowInfo>> {
     let windows = Window::enumerate().map_err(|e| anyhow!("enumerate windows: {e}"))?;
-    println!("{:<8} {:<12} {}", "PID", "SIZE", "TITLE");
+    let mut out = Vec::new();
     for w in windows {
         let title = w.title().unwrap_or_default();
         if title.trim().is_empty() {
@@ -37,9 +51,28 @@ pub fn list_windows() -> Result<()> {
         if wd <= 0 || hd <= 0 {
             continue;
         }
-        println!("{:<8} {:<12} {}", w.process_id().unwrap_or(0), format!("{wd}x{hd}"), title);
+        out.push(WindowInfo {
+            pid: w.process_id().unwrap_or(0),
+            width: wd,
+            height: hd,
+            title,
+        });
+    }
+    Ok(out)
+}
+
+pub fn list_windows() -> Result<()> {
+    println!("{:<8} {:<12} {}", "PID", "SIZE", "TITLE");
+    for w in enumerate_windows()? {
+        println!("{:<8} {:<12} {}", w.pid, format!("{}x{}", w.width, w.height), w.title);
     }
     Ok(())
+}
+
+fn publish(mon: &Option<Arc<LiveMonitor>>, f: impl FnOnce(&mut LiveStats)) {
+    if let Some(m) = mon {
+        m.update(f);
+    }
 }
 
 struct PairState {
@@ -49,8 +82,39 @@ struct PairState {
     pending: VecDeque<f32>,
 }
 
+/// 命令行实时模式入口（无监控对象）。
 pub fn run(args: RunArgs) -> Result<()> {
+    run_with(args, None)
+}
+
+/// 带监控的实时会话：无论成功或失败，退出时都会把最终阶段写进 `monitor`。
+pub fn run_with(args: RunArgs, monitor: Option<Arc<LiveMonitor>>) -> Result<()> {
+    let res = run_inner(args, monitor.clone());
+    match &res {
+        Ok(()) => publish(&monitor, |s| {
+            s.phase = LivePhase::Stopped;
+            if s.detail.is_empty() {
+                s.detail = "已停止".into();
+            }
+        }),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log::error!("{msg}");
+            publish(&monitor, |s| {
+                s.phase = LivePhase::Failed;
+                s.detail = msg;
+            });
+        }
+    }
+    res
+}
+
+fn run_inner(args: RunArgs, monitor: Option<Arc<LiveMonitor>>) -> Result<()> {
     overlay::enable_dpi_awareness();
+    publish(&monitor, |s| {
+        s.phase = LivePhase::Starting;
+        s.detail = "正在定位目标窗口…".into();
+    });
 
     // ---------- resolve capture target ----------
     let target = match &args.target {
@@ -69,6 +133,11 @@ pub fn run(args: RunArgs) -> Result<()> {
     }
     let pid = target.process_id().unwrap_or(0);
     log::info!("target window: \"{}\" (pid {})", title, pid);
+    publish(&monitor, |s| {
+        s.target_title = title.clone();
+        s.target_pid = pid;
+        s.detail = "正在创建覆盖窗口…".into();
+    });
 
     // Raw HWND of the same window (by exact title) for accurate DWM geometry.
     let target_hwnd = unsafe { FindWindowW(None, &HSTRING::from(title.as_str())) }
@@ -108,12 +177,27 @@ pub fn run(args: RunArgs) -> Result<()> {
         out_size.1,
         refresh_hz
     );
+    publish(&monitor, |s| {
+        s.out_w = out_size.0;
+        s.out_h = out_size.1;
+        s.refresh_hz = refresh_hz;
+        s.multiplier = multiplier;
+        s.flow_mode = matches!(interp_mode, InterpMode::Flow);
+        s.fullscreen = args.fullscreen;
+        s.cursor = args.cursor;
+        s.sharp = sharp;
+        s.detail = "正在初始化 GPU…".into();
+    });
 
     let instance = gpu::create_instance();
     let surface = instance
         .create_surface(overlay_box)
         .context("failed to create a DXGI swapchain surface for the overlay window")?;
     let gpu: Gpu = gpu::init_gpu(&instance, Some(&surface), args.gpu.as_deref())?;
+    publish(&monitor, |s| {
+        s.gpu_name = gpu.info.name.clone();
+        s.detail = "正在等待首帧捕获…".into();
+    });
 
     // ---------- start capture thread ----------
     let mailbox = Arc::new(Mailbox::new());
@@ -140,8 +224,14 @@ pub fn run(args: RunArgs) -> Result<()> {
         if let Some(f) = mailbox.take() {
             break f;
         }
+        if monitor.as_ref().is_some_and(|m| m.stop_requested()) {
+            let _ = capture.stop();
+            publish(&monitor, |s| s.detail = "已停止".into());
+            return Ok(());
+        }
         if !overlay::pump_messages() {
             let _ = capture.stop();
+            publish(&monitor, |s| s.detail = "已停止（热键 Ctrl+Alt+Q 或覆盖窗关闭）".into());
             return Ok(());
         }
         if capture.is_finished() || !mailbox.alive.load(Ordering::Relaxed) {
@@ -150,6 +240,10 @@ pub fn run(args: RunArgs) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     };
     log::info!("capturing {}x{} BGRA8", first.width, first.height);
+    publish(&monitor, |s| {
+        s.capture_w = first.width;
+        s.capture_h = first.height;
+    });
 
     let mut frame_gen = FrameGen::new(&gpu, first.width, first.height, COLOR_FORMAT);
     frame_gen.upload(0, &first.data);
@@ -176,13 +270,42 @@ pub fn run(args: RunArgs) -> Result<()> {
     let mut captured: u32 = 0;
     let mut presented: u32 = 0;
 
+    // ---------- 监控采样状态 ----------
+    let run_t0 = Instant::now();
+    let mut sample_t = Instant::now();
+    let mut c_cap: u32 = 0;
+    let mut c_pres: u32 = 0;
+    let mut c_flow: u32 = 0;
+    let mut c_gen: u32 = 0;
+    let mut upload_ms_sum = 0.0f32;
+    let mut upload_n: u32 = 0;
+    let mut tick_ms_sum = 0.0f32;
+    let mut tick_n: u32 = 0;
+    let mut total_captured: u64 = 0;
+    let mut total_presented: u64 = 0;
+    let mut total_gen: u64 = 0;
+    let mut total_flow: u64 = 0;
+
+    publish(&monitor, |s| {
+        s.phase = LivePhase::Running;
+        s.detail = "帧生成管线运行中".into();
+        s.run_secs = 0.0;
+    });
+
     loop {
+        if monitor.as_ref().is_some_and(|m| m.stop_requested()) {
+            log::info!("stop requested");
+            publish(&monitor, |s| s.detail = "已停止".into());
+            break;
+        }
         if !overlay::pump_messages() {
             log::info!("quit requested");
+            publish(&monitor, |s| s.detail = "已停止（热键 Ctrl+Alt+Q 或覆盖窗关闭）".into());
             break;
         }
         if capture.is_finished() || !mailbox.alive.load(Ordering::Relaxed) {
             log::info!("capture source closed");
+            publish(&monitor, |s| s.detail = "捕获源已关闭（目标窗口已退出）".into());
             break;
         }
 
@@ -195,6 +318,10 @@ pub fn run(args: RunArgs) -> Result<()> {
                 overlay_box.set_rect(r.0, r.1, r.2, r.3);
                 out_size = (r.2 as u32, r.3 as u32);
                 presenter.resize(&gpu.device, out_size.0, out_size.1);
+                publish(&monitor, |s| {
+                    s.out_w = out_size.0;
+                    s.out_h = out_size.1;
+                });
             }
         }
         if last_topmost.elapsed() >= Duration::from_secs(1) {
@@ -205,6 +332,8 @@ pub fn run(args: RunArgs) -> Result<()> {
         // ---------- ingest the newest captured frame ----------
         if let Some(f) = mailbox.take() {
             captured += 1;
+            c_cap += 1;
+            total_captured += 1;
             if f.width != frame_gen.width || f.height != frame_gen.height {
                 log::info!("capture size changed to {}x{}; rebuilding GPU pipeline", f.width, f.height);
                 frame_gen = FrameGen::new(&gpu, f.width, f.height, COLOR_FORMAT);
@@ -224,9 +353,18 @@ pub fn run(args: RunArgs) -> Result<()> {
                 latest_ts = f.ts;
                 pair = None;
                 pending_flow_dir = None;
+                publish(&monitor, |s| {
+                    s.capture_w = f.width;
+                    s.capture_h = f.height;
+                    s.pair_active = false;
+                    s.pending = 0;
+                });
             } else {
                 let new_slot = 1 - latest_slot;
+                let up_t = Instant::now();
                 frame_gen.upload(new_slot, &f.data);
+                upload_ms_sum += up_t.elapsed().as_secs_f32() * 1000.0;
+                upload_n += 1;
                 let dt = f.ts.saturating_duration_since(latest_ts);
                 let ratio = (dt.as_secs_f64() / tick.as_secs_f64()).round() as i64;
                 let n_eff = ratio.clamp(1, multiplier as i64) as u32;
@@ -266,6 +404,7 @@ pub fn run(args: RunArgs) -> Result<()> {
             }
         }
 
+        let tick_t = Instant::now();
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -274,9 +413,25 @@ pub fn run(args: RunArgs) -> Result<()> {
             });
         if let Some(dir) = pending_flow_dir.take() {
             frame_gen.record_flow(&mut encoder, dir);
+            c_flow += 1;
+            total_flow += 1;
         }
         if let Some((dir, t, mode)) = interp_cmd {
             frame_gen.record_interp(&mut encoder, dir, t, mode);
+            let generated = !matches!(mode, InterpMode::CopyA) && t < 0.999;
+            if generated {
+                c_gen += 1;
+                total_gen += 1;
+            }
+            if !matches!(mode, InterpMode::CopyA) {
+                let pending = pair.as_ref().map(|p| p.pending.len()).unwrap_or(0) as u32;
+                let pair_active = pair.is_some();
+                publish(&monitor, |s| {
+                    s.last_t = t;
+                    s.pending = pending;
+                    s.pair_active = pair_active;
+                });
+            }
         }
 
         let surface_tex = match presenter.acquire() {
@@ -296,8 +451,12 @@ pub fn run(args: RunArgs) -> Result<()> {
             .create_view(&wgpu::TextureViewDescriptor::default());
         presenter.blit(&mut encoder, &view);
         gpu.queue.submit(Some(encoder.finish()));
+        tick_ms_sum += tick_t.elapsed().as_secs_f32() * 1000.0;
+        tick_n += 1;
         gpu.queue.present(surface_tex);
         presented += 1;
+        c_pres += 1;
+        total_presented += 1;
 
         if stat_t.elapsed() >= Duration::from_secs(1) {
             let s = stat_t.elapsed().as_secs_f32();
@@ -314,6 +473,48 @@ pub fn run(args: RunArgs) -> Result<()> {
             captured = 0;
             presented = 0;
             stat_t = Instant::now();
+        }
+
+        // ---------- 250 ms 监控采样 ----------
+        if sample_t.elapsed().as_secs_f32() >= SAMPLE_SECS {
+            let dt = sample_t.elapsed().as_secs_f32().max(0.001);
+            sample_t = Instant::now();
+            let sample = FpsSample {
+                t: run_t0.elapsed().as_secs_f32(),
+                capture_fps: c_cap as f32 / dt,
+                present_fps: c_pres as f32 / dt,
+                flow_fps: c_flow as f32 / dt,
+                gen_fps: c_gen as f32 / dt,
+            };
+            let upload_avg = if upload_n > 0 { upload_ms_sum / upload_n as f32 } else { 0.0 };
+            let tick_avg = if tick_n > 0 { tick_ms_sum / tick_n as f32 } else { 0.0 };
+            let secs = run_t0.elapsed().as_secs_f32();
+            publish(&monitor, |s| {
+                s.capture_fps = sample.capture_fps;
+                s.present_fps = sample.present_fps;
+                s.flow_fps = sample.flow_fps;
+                s.gen_fps = sample.gen_fps;
+                s.upload_ms = upload_avg;
+                s.tick_ms = tick_avg;
+                s.captured_total = total_captured;
+                s.presented_total = total_presented;
+                s.gen_total = total_gen;
+                s.flow_total = total_flow;
+                s.run_secs = secs;
+                s.history.push(sample);
+                if s.history.len() > HISTORY_CAP {
+                    let drop = s.history.len() - HISTORY_CAP;
+                    s.history.drain(0..drop);
+                }
+            });
+            c_cap = 0;
+            c_pres = 0;
+            c_flow = 0;
+            c_gen = 0;
+            upload_ms_sum = 0.0;
+            upload_n = 0;
+            tick_ms_sum = 0.0;
+            tick_n = 0;
         }
     }
 

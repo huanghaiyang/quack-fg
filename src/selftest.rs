@@ -1,4 +1,7 @@
 //! GPU self-test and benchmark on synthetic frames (no window / capture needed).
+//!
+//! 结果先构造为结构化报告（[`SelftestReport`] / [`BenchReport`]），
+//! 命令行子命令（`selftest` / `bench`）负责打印，CPUI 测试台页面负责可视化。
 
 use std::time::Instant;
 
@@ -6,6 +9,70 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::gpu::frame_gen::{FrameGen, InterpMode};
 use crate::gpu::{self, Gpu};
+
+// ---------------------------------------------------------------------------
+// 报告类型
+// ---------------------------------------------------------------------------
+
+/// 单项自测结果。
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub id: u32,
+    /// 中文短名（GUI 展示）。
+    pub name: &'static str,
+    pub pass: bool,
+    /// 一行量化摘要（GUI 展示）。
+    pub detail: String,
+}
+
+/// GPU 自测报告（CLI `selftest` 与 CPUI 测试台共用）。
+#[derive(Clone, Debug)]
+pub struct SelftestReport {
+    pub adapter: String,
+    pub backend: String,
+    pub checks: Vec<Check>,
+    /// 与 CLI 打印内容一致的控制台式记录。
+    pub log: Vec<String>,
+    pub failures: u32,
+}
+
+impl SelftestReport {
+    pub fn passed(&self) -> bool {
+        self.failures == 0 && !self.checks.is_empty()
+    }
+}
+
+/// GPU 基准报告（CLI `bench` 与 CPUI 测试台共用）。
+#[derive(Clone, Debug)]
+pub struct BenchReport {
+    pub adapter: String,
+    pub backend: String,
+    pub width: u32,
+    pub height: u32,
+    pub iters: u32,
+    /// 每捕获帧：前向 + 后向光流（毫秒）。
+    pub flow_ms: f64,
+    /// 每生成帧：splat + resolve（毫秒）。
+    pub interp_ms: f64,
+    /// 每捕获帧：CPU → GPU 上传（毫秒）。
+    pub upload_ms: f64,
+}
+
+impl BenchReport {
+    /// 2× 帧生成时每个捕获帧的 GPU 成本（光流 + 两帧生成）。
+    pub fn frame_budget_ms(&self) -> f64 {
+        self.flow_ms + 2.0 * self.interp_ms
+    }
+
+    /// 由 GPU 成本反推的理论捕获帧率上限。
+    pub fn max_capture_fps(&self) -> f64 {
+        1000.0 / self.frame_budget_ms().max(0.001)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 读回与合成帧辅助
+// ---------------------------------------------------------------------------
 
 fn readback(
     device: &wgpu::Device,
@@ -184,18 +251,32 @@ fn synth_with_square(w: u32, h: u32, sx: i32, sy: i32) -> Vec<u8> {
     img
 }
 
-pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
+// ---------------------------------------------------------------------------
+// 自测
+// ---------------------------------------------------------------------------
+
+/// 运行 5 项合成帧自测并返回结构化报告（不打印任何内容，可在线程中调用）。
+pub fn selftest_report(gpu_filter: Option<&str>) -> Result<SelftestReport> {
     let instance = gpu::create_instance();
     let gpu: Gpu = gpu::init_gpu(&instance, None, gpu_filter)?;
-    println!("adapter : {}", gpu.info.name);
-    println!("backend : {:?}", gpu.info.backend);
-    println!();
+    let adapter = gpu.info.name.clone();
+    let backend = format!("{:?}", gpu.info.backend);
+    let mut log: Vec<String> = Vec::new();
+    let mut checks: Vec<Check> = Vec::new();
+    let mut failures = 0u32;
+
+    macro_rules! out {
+        ($($arg:tt)*) => { log.push(format!($($arg)*)) };
+    }
+
+    out!("adapter : {adapter}");
+    out!("backend : {backend}");
+    log.push(String::new());
 
     let (w, h) = (320u32, 240u32);
     let a = synth_frame(w, h, 0);
     let b = synth_frame(w, h, 1);
     let no_square = synth_frame(w, h, 2);
-    let mut failures = 0u32;
 
     // ================= Test 1: moving square, flow interpolation at t = 0.5 =================
     {
@@ -215,13 +296,19 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
         let ey = (ay + by) * 0.5;
         let err = ((ix - ex).powi(2) + (iy - ey).powi(2)).sqrt();
         let ok = err < 2.0 && inn > an / 2 && ax > 0.0 && bx > 0.0;
-        println!(
+        out!(
             "[1] moving square interpolation @ t=0.5 : {}",
             if ok { "PASS" } else { "FAIL" }
         );
-        println!(
+        out!(
             "    centroid A=({ax:.2},{ay:.2}) B=({bx:.2},{by:.2}) interp=({ix:.2},{iy:.2}) expected=({ex:.2},{ey:.2}) err={err:.3}px pixels={an}/{bn}/{inn}"
         );
+        checks.push(Check {
+            id: 1,
+            name: "运动方块中点插值 (t = 0.5)",
+            pass: ok,
+            detail: format!("质心误差 {err:.3} px（阈值 2 px） · 亮像素 {inn}"),
+        });
         if !ok || std::env::var("QUACK_DIAG").is_ok() {
             failures += if ok { 0 } else { 1 };
             // diagnostics: compare against the ideal intermediate frame (square at the midpoint)
@@ -249,8 +336,11 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
                     }
                 }
             }
-            println!("    diag: pixels far from ideal midpoint frame: {bad}, bbox=({},{})-({},{})", bad_min.0, bad_min.1, bad_max.0, bad_max.1);
-            println!("    diag: samples {}", first_bad.join(" "));
+            out!(
+                "    diag: pixels far from ideal midpoint frame: {bad}, bbox=({},{})-({},{})",
+                bad_min.0, bad_min.1, bad_max.0, bad_max.1
+            );
+            out!("    diag: samples {}", first_bad.join(" "));
         }
 
         // flow sanity on the smoothed forward flow texture (RG32Float, cells of 8x8)
@@ -274,7 +364,7 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
             )
         };
         let (bx2, by2) = bcell(16, 12); // block fully inside the square in frame B (x 128..168, y 76..116)
-        println!("    diag: flow B->A at B square cell = ({bx2:.1},{by2:.1}) expected (-48.0,24.0)");
+        out!("    diag: flow B->A at B square cell = ({bx2:.1},{by2:.1}) expected (-48.0,24.0)");
         let pf = readback(&gpu.device, &gpu.queue, fg.pixel_flow_texture(true), w, h, 8)?;
         let pb = readback(&gpu.device, &gpu.queue, fg.pixel_flow_texture(false), w, h, 8)?;
         let pfl = |buf: &[u8], x: usize, y: usize| -> (f32, f32) {
@@ -325,17 +415,23 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
             let mb = f32::from_le_bytes(mb_b[mi..mi + 4].try_into().unwrap());
             let ai = (y * w as usize + x) * 8;
             let h16 = |k: usize| half_to_f32(u16::from_le_bytes(acc_b[ai + k * 2..ai + k * 2 + 2].try_into().unwrap()));
-            println!(
+            out!(
                 "    diag: ({x},{y}) fwd=({f1:.1},{f2:.1}) bwd=({g1:.1},{g2:.1}) maskA={ma:.0} maskB={mb:.0} accum=({:.0},{:.0},{:.0},a={:.2}) out=[{}, {}, {}]",
                 h16(0) * 255.0, h16(1) * 255.0, h16(2) * 255.0, h16(3),
                 out[i], out[i + 1], out[i + 2]
             );
         }
         let flow_ok = (fx - 48.0).abs() <= 2.0 && (fy + 24.0).abs() <= 2.0 && zx.abs() <= 1.0 && zy.abs() <= 1.0;
-        println!(
+        out!(
             "[2] optical flow A->B : {}  (square cell flow=({fx:.1},{fy:.1}) expected=(48.0,-24.0); static cell=({zx:.1},{zy:.1}) expected=(0,0))",
             if flow_ok { "PASS" } else { "FAIL" }
         );
+        checks.push(Check {
+            id: 2,
+            name: "双向光流 A→B / B→A",
+            pass: flow_ok,
+            detail: format!("方块块流 ({fx:.1}, {fy:.1})，期望 (48.0, -24.0) · 静止块 ({zx:.1}, {zy:.1})"),
+        });
         if !flow_ok {
             failures += 1;
         }
@@ -362,11 +458,17 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
         }
         let frac_big = big as f64 / a.len() as f64;
         let ok = frac_big < 0.005;
-        println!(
+        out!(
             "[3] static identity (A==B, t=0.5) : {}  (max diff={max_diff}, pixels off by >8: {:.4}%)",
             if ok { "PASS" } else { "FAIL" },
             frac_big * 100.0
         );
+        checks.push(Check {
+            id: 3,
+            name: "静态同帧恒等 (A = B, t = 0.5)",
+            pass: ok,
+            detail: format!("最大差 {max_diff} · 偏差 >8 的像素 {:.4}%", frac_big * 100.0),
+        });
         if !ok {
             failures += 1;
         }
@@ -388,7 +490,13 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
             dmax = dmax.max((b[i] as i32 - out[i] as i32).abs());
         }
         let ok = dmax == 0;
-        println!("[4] endpoint t=1.0 equals frame B : {}  (max diff={dmax})", if ok { "PASS" } else { "FAIL" });
+        out!("[4] endpoint t=1.0 equals frame B : {}  (max diff={dmax})", if ok { "PASS" } else { "FAIL" });
+        checks.push(Check {
+            id: 4,
+            name: "端点 t = 1.0 精确等于 B 帧",
+            pass: ok,
+            detail: format!("最大差 {dmax}（要求 0）"),
+        });
         if !ok {
             failures += 1;
         }
@@ -406,23 +514,47 @@ pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
         let pa = pixel_rgba(&a, w, 100, 120);
         let pb = pixel_rgba(&no_square, w, 100, 120);
         let ok2 = p == pa || p == pb;
-        println!(
+        out!(
             "[5] disocclusion fallback (object vanishes) : {}  (pixel={p:?} A={pa:?} B={pb:?})",
             if ok2 { "PASS" } else { "FAIL" }
         );
+        checks.push(Check {
+            id: 5,
+            name: "遮挡兜底（物体在 B 帧消失）",
+            pass: ok2,
+            detail: format!("输出像素 {p:?}，命中 A {pa:?} 或 B {pb:?}"),
+        });
         if !ok2 {
             failures += 1;
         }
     }
 
-    println!();
-    if failures == 0 {
+    log.push(String::new());
+    Ok(SelftestReport {
+        adapter,
+        backend,
+        checks,
+        log,
+        failures,
+    })
+}
+
+pub fn run_selftest(gpu_filter: Option<&str>) -> Result<()> {
+    let report = selftest_report(gpu_filter)?;
+    for line in &report.log {
+        println!("{line}");
+    }
+    if report.failures == 0 {
         println!("ALL TESTS PASSED");
         Ok(())
     } else {
-        bail!("{failures} test(s) failed");
+        bail!("{} test(s) failed", report.failures);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 基准测试
+// ---------------------------------------------------------------------------
 
 fn bench_frame(w: u32, h: u32, variant: u32) -> Vec<u8> {
     let mut img = vec![0u8; (w * h * 4) as usize];
@@ -459,14 +591,11 @@ fn bench_frame(w: u32, h: u32, variant: u32) -> Vec<u8> {
     img
 }
 
-pub fn run_bench(gpu_filter: Option<&str>, w: u32, h: u32, iters: usize) -> Result<()> {
+/// 运行 GPU 基准并返回结构化报告（不打印任何内容，可在线程中调用）。
+pub fn bench_report(gpu_filter: Option<&str>, w: u32, h: u32, iters: usize) -> Result<BenchReport> {
     let iters = iters.max(3);
     let instance = gpu::create_instance();
     let gpu: Gpu = gpu::init_gpu(&instance, None, gpu_filter)?;
-    println!("adapter : {}", gpu.info.name);
-    println!("backend : {:?}", gpu.info.backend);
-    println!("size    : {w}x{h}, iterations: {iters}");
-    println!();
 
     let a = bench_frame(w, h, 0);
     let b = bench_frame(w, h, 1);
@@ -519,15 +648,32 @@ pub fn run_bench(gpu_filter: Option<&str>, w: u32, h: u32, iters: usize) -> Resu
         .map_err(|e| anyhow!("poll: {e}"))?;
     let upload_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
-    let frame_budget = flow_ms + 2.0 * interp_ms;
-    println!("flow  (per captured frame, fwd+bwd) : {flow_ms:8.3} ms");
-    println!("interp(per generated frame)        : {interp_ms:8.3} ms");
-    println!("upload(per captured frame)         : {upload_ms:8.3} ms");
+    Ok(BenchReport {
+        adapter: gpu.info.name.clone(),
+        backend: format!("{:?}", gpu.info.backend),
+        width: w,
+        height: h,
+        iters: iters as u32,
+        flow_ms,
+        interp_ms,
+        upload_ms,
+    })
+}
+
+pub fn run_bench(gpu_filter: Option<&str>, w: u32, h: u32, iters: usize) -> Result<()> {
+    let r = bench_report(gpu_filter, w, h, iters)?;
+    println!("adapter : {}", r.adapter);
+    println!("backend : {}", r.backend);
+    println!("size    : {}x{}, iterations: {}", r.width, r.height, r.iters);
+    println!();
+    println!("flow  (per captured frame, fwd+bwd) : {:8.3} ms", r.flow_ms);
+    println!("interp(per generated frame)        : {:8.3} ms", r.interp_ms);
+    println!("upload(per captured frame)         : {:8.3} ms", r.upload_ms);
     println!();
     println!(
         "2x frame-gen GPU cost per captured frame ≈ {:.3} ms  => GPU headroom for {:.0} captured fps",
-        frame_budget,
-        1000.0 / frame_budget.max(0.001)
+        r.frame_budget_ms(),
+        r.max_capture_fps()
     );
     Ok(())
 }
